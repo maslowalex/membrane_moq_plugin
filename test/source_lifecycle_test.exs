@@ -231,32 +231,7 @@ defmodule Membrane.MoQ.SourceLifecycleTest do
   } do
     # Endless synthetic audio keeps the broadcast alive
     # while the video track is added and the audio track is later removed.
-    endless_opus =
-      {0,
-       fn i, size ->
-         buffers =
-           for n <- i..(i + size - 1) do
-             %Membrane.Buffer{payload: <<n::32>>, pts: Membrane.Time.milliseconds(20 * n)}
-           end
-
-         {[buffer: {:output, buffers}], i + size}
-       end}
-
-    publisher =
-      Testing.Pipeline.start_link_supervised!(
-        spec:
-          child(:audio_source, %Testing.Source{
-            stream_format: %Membrane.Opus{channels: 2, self_delimiting?: false},
-            output: endless_opus
-          })
-          |> child(:audio_realtimer, Membrane.Realtimer)
-          |> via_in(Pad.ref(:input, :audio), options: [track: "audio"])
-          |> child(:sink, %Membrane.MoQ.Sink{
-            url: relay.url,
-            broadcast: broadcast,
-            disable_tls_verify?: relay.disable_tls_verify?
-          })
-      )
+    publisher = start_audio_publisher!(relay, broadcast)
 
     receiver =
       Testing.Pipeline.start_link_supervised!(
@@ -273,18 +248,7 @@ defmodule Membrane.MoQ.SourceLifecycleTest do
     assert_pipeline_notified(receiver, :source, {:new_track, {"audio", %Membrane.Opus{}}}, 15_000)
     refute_sink_stream_format(receiver, :video_sink, _format, 500)
 
-    Testing.Pipeline.execute_actions(publisher,
-      spec:
-        child(:video_file, %Membrane.File.Source{location: "test/fixtures/bbb_with_aud.h264"})
-        |> child(:video_parser, %Membrane.H264.Parser{
-          output_stream_structure: :avc1,
-          generate_best_effort_timestamps: %{framerate: {30, 1}}
-        })
-        |> child(:video_take, %Take{count: 40})
-        |> child(:video_realtimer, Membrane.Realtimer)
-        |> via_in(Pad.ref(:input, :video), options: [track: @track])
-        |> get_child(:sink)
-    )
+    add_video_track(publisher)
 
     assert_pipeline_notified(receiver, :source, {:new_track, {@track, %Membrane.H264{}}}, 15_000)
     assert_sink_stream_format(receiver, :video_sink, %Membrane.H264{}, 10_000)
@@ -340,6 +304,90 @@ defmodule Membrane.MoQ.SourceLifecycleTest do
     assert_sink_buffer(receiver, :sink, %Membrane.Buffer{}, 10_000)
   end
 
+  test "an :update_subscription for a live track leaves its pad flowing", %{
+    relay: relay,
+    broadcast: broadcast
+  } do
+    _publisher = start_publisher!(relay, broadcast, frames: 300)
+
+    receiver = start_unlinked_receiver!(relay, broadcast)
+    ref = Process.monitor(receiver)
+
+    assert_sink_buffer(receiver, :sink, %Membrane.Buffer{}, 15_000)
+
+    Testing.Pipeline.notify_child(
+      receiver,
+      :source,
+      {:update_subscription, @track, %ExMoQ.Subscription{priority: 200, latency_ns: 300_000_000}}
+    )
+
+    # A track without a linked pad is ignored.
+    Testing.Pipeline.notify_child(
+      receiver,
+      :source,
+      {:update_subscription, "ghost", %ExMoQ.Subscription{priority: 1}}
+    )
+
+    assert %{priority: 200, latency_ns: 300_000_000} =
+             stored_subscription(receiver, Pad.ref(:output, :video))
+
+    refute_receive {:DOWN, ^ref, :process, ^receiver, _reason}, 500
+    refute_pipeline_notified(receiver, :source, {:subscription_died, _payload}, 500)
+
+    for _i <- 1..20 do
+      assert_sink_buffer(receiver, :sink, %Membrane.Buffer{}, 10_000)
+    end
+  end
+
+  test "a pad waiting for its track subscribes with the updated parameters", %{
+    relay: relay,
+    broadcast: broadcast
+  } do
+    publisher = start_audio_publisher!(relay, broadcast)
+
+    receiver =
+      Testing.Pipeline.start_link_supervised!(
+        spec:
+          child(:source, %Membrane.MoQ.Source{
+            url: relay.url,
+            broadcast: broadcast,
+            disable_tls_verify?: relay.disable_tls_verify?
+          })
+          |> via_out(Pad.ref(:output, :video),
+            options: [
+              track: @track,
+              subscription: %ExMoQ.Subscription{group_start: 0, latency_ns: 200_000_000}
+            ]
+          )
+          |> child(:sink, Testing.Sink)
+      )
+
+    assert_pipeline_notified(receiver, :source, {:new_track, {"audio", %Membrane.Opus{}}}, 15_000)
+
+    Testing.Pipeline.notify_child(
+      receiver,
+      :source,
+      {:update_subscription, @track,
+       %ExMoQ.Subscription{priority: 200, group_start: 7, latency_ns: 300_000_000}}
+    )
+
+    # `group_start` of the pad option is kept.
+    assert %ExMoQ.Subscription{priority: 200, group_start: 0, latency_ns: 300_000_000} ==
+             stored_subscription(receiver, Pad.ref(:output, :video))
+
+    add_video_track(publisher)
+
+    assert_sink_stream_format(receiver, :sink, %Membrane.H264{}, 15_000)
+    assert_sink_buffer(receiver, :sink, %Membrane.Buffer{}, 10_000)
+  end
+
+  # The notification is asynchronous; reading the element state after it is
+  # ordered behind the notification in the source's mailbox.
+  defp stored_subscription(pipeline, pad) do
+    source_pid = Testing.Pipeline.get_child_pid!(pipeline, :source)
+    :sys.get_state(source_pid).internal_state.subscriptions[pad]
+  end
+
   defp start_publisher!(relay, broadcast, opts \\ []) do
     frames = Keyword.get(opts, :frames, 40)
 
@@ -358,6 +406,49 @@ defmodule Membrane.MoQ.SourceLifecycleTest do
           broadcast: broadcast,
           disable_tls_verify?: relay.disable_tls_verify?
         })
+    )
+  end
+
+  defp start_audio_publisher!(relay, broadcast) do
+    endless_opus =
+      {0,
+       fn i, size ->
+         buffers =
+           for n <- i..(i + size - 1) do
+             %Membrane.Buffer{payload: <<n::32>>, pts: Membrane.Time.milliseconds(20 * n)}
+           end
+
+         {[buffer: {:output, buffers}], i + size}
+       end}
+
+    Testing.Pipeline.start_link_supervised!(
+      spec:
+        child(:audio_source, %Testing.Source{
+          stream_format: %Membrane.Opus{channels: 2, self_delimiting?: false},
+          output: endless_opus
+        })
+        |> child(:audio_realtimer, Membrane.Realtimer)
+        |> via_in(Pad.ref(:input, :audio), options: [track: "audio"])
+        |> child(:sink, %Membrane.MoQ.Sink{
+          url: relay.url,
+          broadcast: broadcast,
+          disable_tls_verify?: relay.disable_tls_verify?
+        })
+    )
+  end
+
+  defp add_video_track(publisher) do
+    Testing.Pipeline.execute_actions(publisher,
+      spec:
+        child(:video_file, %Membrane.File.Source{location: "test/fixtures/bbb_with_aud.h264"})
+        |> child(:video_parser, %Membrane.H264.Parser{
+          output_stream_structure: :avc1,
+          generate_best_effort_timestamps: %{framerate: {30, 1}}
+        })
+        |> child(:video_take, %Take{count: 40})
+        |> child(:video_realtimer, Membrane.Realtimer)
+        |> via_in(Pad.ref(:input, :video), options: [track: @track])
+        |> get_child(:sink)
     )
   end
 

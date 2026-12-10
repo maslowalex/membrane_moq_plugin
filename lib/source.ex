@@ -24,6 +24,15 @@ defmodule Membrane.MoQ.Source do
     * `{:disconnected, reason :: String.t() | ExMoQ.Native.close_reason()}`
         when the broadcast goes away or the session drops.
         The source sends `:end_of_stream` to all active pads.
+
+  ## Notifications from the parent
+
+    * `{:update_subscription, track :: ExMoQ.Native.track(), ExMoQ.Subscription.t()}`
+        changes the subscription parameters of every pad linked for `track`.
+        `priority` and `latency_ns` are applied, `group_start` is ignored.
+        A live subscription is updated in place, see `ExMoQ.Native.update_subscription/3`.
+        A pad that still waits for its track subscribes with the new values.
+        A `track` without a linked pad is ignored.
   """
   use Membrane.Source
 
@@ -109,6 +118,8 @@ defmodule Membrane.MoQ.Source do
             # subscriptions for which a native task forwarding frames exists,
             # entries only move from `waiting` to `active`
             active: %{Native.token() => {Membrane.Pad.ref(), Native.track()}},
+            # parameters set with `:update_subscription`, they replace the pad option
+            subscriptions: %{Membrane.Pad.ref() => ExMoQ.Subscription.t()},
             catalog: Catalog.t(),
             status: :connecting | :ready | :disconnect_pending | :disconnected
           }
@@ -121,6 +132,7 @@ defmodule Membrane.MoQ.Source do
                   next_token: 0,
                   waiting: MapSet.new(),
                   active: %{},
+                  subscriptions: %{},
                   catalog: %Catalog{},
                   status: :connecting
                 ]
@@ -169,6 +181,20 @@ defmodule Membrane.MoQ.Source do
 
   @impl true
   def handle_playing(ctx, state), do: subscribe_ready(ctx, state)
+
+  @impl true
+  def handle_parent_notification(
+        {:update_subscription, track, %ExMoQ.Subscription{} = update},
+        ctx,
+        state
+      ) do
+    state =
+      for {pad, %{options: %{track: ^track}}} <- ctx.pads, reduce: state do
+        state -> update_subscription(pad, update, ctx, state)
+      end
+
+    {[], state}
+  end
 
   @impl true
   def handle_info(:moq_connected, ctx, state) do
@@ -287,7 +313,7 @@ defmodule Membrane.MoQ.Source do
           %{state | waiting: MapSet.delete(state.waiting, pad)}
       end
 
-    {[], state}
+    {[], %{state | subscriptions: Map.delete(state.subscriptions, pad)}}
   end
 
   @spec handle_closed(
@@ -365,7 +391,8 @@ defmodule Membrane.MoQ.Source do
   @spec subscribe_pad(Membrane.Pad.ref(), Membrane.Element.CallbackContext.t(), State.t()) ::
           {[Membrane.Element.Action.t()], State.t()}
   defp subscribe_pad(pad, ctx, state) do
-    %{track: track, subscription: subscription} = ctx.pads[pad].options
+    %{track: track} = ctx.pads[pad].options
+    subscription = subscription(pad, ctx, state)
 
     with format when format != nil <- Catalog.rendition(state.catalog, track),
          token = state.next_token,
@@ -393,12 +420,50 @@ defmodule Membrane.MoQ.Source do
     end
   end
 
+  @spec subscription(Membrane.Pad.ref(), Membrane.Element.CallbackContext.t(), State.t()) ::
+          ExMoQ.Subscription.t()
+  defp subscription(pad, ctx, state),
+    do: Map.get(state.subscriptions, pad, ctx.pads[pad].options.subscription)
+
+  @spec update_subscription(
+          Membrane.Pad.ref(),
+          ExMoQ.Subscription.t(),
+          Membrane.Element.CallbackContext.t(),
+          State.t()
+        ) :: State.t()
+  defp update_subscription(pad, update, ctx, state) do
+    subscription = %{
+      subscription(pad, ctx, state)
+      | priority: update.priority,
+        latency_ns: update.latency_ns
+    }
+
+    case Enum.find(state.active, fn {_token, {p, _track}} -> p == pad end) do
+      {token, _sub} ->
+        # an error means the consumer closed; the `:disconnected` path handles that
+        _result = Native.update_subscription(state.consumer, token, subscription)
+
+      nil ->
+        # not subscribed yet; `subscribe_pad/3` picks the stored value up
+        :ok
+    end
+
+    %{state | subscriptions: Map.put(state.subscriptions, pad, subscription)}
+  end
+
   @spec become_disconnected(Membrane.Element.CallbackContext.t(), State.t()) ::
           {[Membrane.Element.Action.t()], State.t()}
   defp become_disconnected(ctx, %State{} = state) do
     actions = for {pad, %{end_of_stream?: false}} <- ctx.pads, do: {:end_of_stream, pad}
 
     {actions,
-     %{state | status: :disconnected, waiting: MapSet.new(), active: %{}, catalog: %Catalog{}}}
+     %{
+       state
+       | status: :disconnected,
+         waiting: MapSet.new(),
+         active: %{},
+         subscriptions: %{},
+         catalog: %Catalog{}
+     }}
   end
 end
